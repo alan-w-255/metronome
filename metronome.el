@@ -5,7 +5,7 @@
 ;; Version: 0.2
 ;; Package-Requires: ((emacs "25.1"))
 ;; URL: https://git.sr.ht/~jagrg/metronome
-;; Author: Jonathan Gregory <jgrg at autistici dot org>
+;; Author: Jonathan Gregory <jagrg at posteo dot com>
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
