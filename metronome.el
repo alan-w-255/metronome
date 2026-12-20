@@ -25,6 +25,10 @@
 ;; This is a very simple metronome for GNU Emacs. To install it from
 ;; source, add metronome.el to your load path and require it. Then M-x
 ;; metronome to play/pause, and C-u M-x metronome to set a new tempo.
+;;
+;; When SoX is available, timing is driven by an external player
+;; process so Emacs stutters and garbage collection do not affect the
+;; beat. Without SoX, it falls back to an Emacs timer.
 
 ;; (require 'metronome)
 ;; (global-set-key (kbd "C-c m") 'metronome)
@@ -43,8 +47,44 @@
   "The filename of the click sound."
   :type 'file)
 
+(defcustom metronome-accent
+  (when load-file-name
+    (concat (file-name-directory load-file-name) "sounds/high.wav"))
+  "The filename of the accented click sound.
+If nil or not readable, `metronome-click' is used for every beat."
+  :type '(choice (const :tag "None" nil) file))
+
+(defcustom metronome-beats-per-bar 4
+  "Number of beats per bar."
+  :type 'integer)
+
+(defcustom metronome-accent-beat 1
+  "Beat within each bar to accent, counting from 1.
+If nil or outside 1..`metronome-beats-per-bar', no accent is used."
+  :type '(choice (const :tag "None" nil) integer))
+
+(defcustom metronome-backend 'auto
+  "Timing backend used to drive the metronome.
+`auto' uses an external SoX process when `sox' is available and
+falls back to an Emacs timer otherwise.  `external' requires SoX.
+`timer' always uses an Emacs timer; its timing is affected when
+Emacs is busy."
+  :type '(choice (const :tag "Automatic" auto)
+                 (const :tag "External process (SoX)" external)
+                 (const :tag "Emacs timer" timer)))
+
+(defcustom metronome-beat-hook nil
+  "Hook run on each beat for visual feedback.
+This hook is intended for lightweight visual updates.  Audio
+playback is driven by the external process backend and does not
+depend on this hook being run on time."
+  :type 'hook)
+
+(defconst metronome--sample-rate 44100
+  "Sample rate used for generated click loops.")
+
 (defvar metronome-timer nil
-  "The timer of the metronome.")
+  "Handle of the active metronome timer or player process.")
 
 (defvar metronome-tempo nil
   "The last tempo defined.")
@@ -52,77 +92,249 @@
 (defvar metronome-paused-p nil
   "Whether the metronome is paused.")
 
+(defvar metronome--beat-timer nil
+  "Timer used to run `metronome-beat-hook'.")
+
+(defvar metronome--loop-file nil
+  "Temporary WAV loop played by the external metronome process.")
+
+(defvar metronome--beat-index 0
+  "Current beat within the bar for the Emacs timer backend.")
+
 
 ;;; Core functions
 
-(defun metronome-play-click ()
-  "Play a click sound."
-  (play-sound `(sound :file ,metronome-click)))
+(defun metronome-play-click (&optional file)
+  "Play a click sound.
+With optional FILE, play FILE instead of `metronome-click'."
+  (play-sound `(sound :file ,(or file metronome-click))))
 
 (defun metronome-duration (bpm)
   "Calculate the duration in seconds between cycles."
   (/ 60 (float bpm)))
 
+(defun metronome--sox-program ()
+  "Return the path to the SoX executable, or nil if unavailable."
+  (executable-find "sox"))
+
+(defun metronome--use-external-p ()
+  "Return non-nil when beats should be driven by an external process."
+  (cond
+   ((eq metronome-backend 'timer) nil)
+   ((eq metronome-backend 'external)
+    (unless (metronome--sox-program)
+      (user-error "SoX (`sox') is required for the external metronome backend"))
+    t)
+   (t (and (metronome--sox-program) t))))
+
+(defun metronome--delete-loop-file ()
+  "Delete the temporary metronome loop file, if any."
+  (when metronome--loop-file
+    (ignore-errors (delete-file metronome--loop-file))
+    (setq metronome--loop-file nil)))
+
+(defun metronome--run-beat-hook ()
+  "Run `metronome-beat-hook'."
+  (run-hooks 'metronome-beat-hook))
+
+(defun metronome--beats-per-bar ()
+  "Return the normalized number of beats per bar."
+  (if (and (integerp metronome-beats-per-bar)
+           (> metronome-beats-per-bar 0))
+      metronome-beats-per-bar
+    1))
+
+(defun metronome--accent-beat-index ()
+  "Return the valid accent beat index, or nil if accents are disabled."
+  (let ((beats (metronome--beats-per-bar)))
+    (and (integerp metronome-accent-beat)
+         (<= 1 metronome-accent-beat beats)
+         metronome-accent-beat)))
+
+(defun metronome--accent-file ()
+  "Return the accent click file if configured and readable, or nil."
+  (and metronome-accent
+       (file-readable-p metronome-accent)
+       (expand-file-name metronome-accent)))
+
+(defun metronome--click-file ()
+  "Return the normalized main click file, or signal an error."
+  (unless (and metronome-click (file-readable-p metronome-click))
+    (user-error "Metronome click sound not found: %s" metronome-click))
+  (expand-file-name metronome-click))
+
+(defun metronome--fill-segment (sox click samples-str file)
+  "Use SOX to render CLICK padded to SAMPLES-STR into FILE."
+  (unless (eql 0 (call-process sox nil nil nil
+                               "-D" click
+                               "-r" (number-to-string metronome--sample-rate)
+                               "-c" "2"
+                               file
+                               "rate" (number-to-string metronome--sample-rate)
+                               "pad" "0" samples-str
+                               "trim" "0" samples-str))
+    (error "SoX failed to generate the metronome click segment")))
+
+(defun metronome--make-loop-file (bpm sox)
+  "Create a seamless bar-length WAV loop for BPM using SOX.
+Return the name of the generated file."
+  (let* ((click (metronome--click-file))
+         (beats (metronome--beats-per-bar))
+         (accent-beat (metronome--accent-beat-index))
+         (accent (and accent-beat (metronome--accent-file)))
+         (samples (max 1 (round (* metronome--sample-rate
+                                   (/ 60.0 (float bpm))))))
+         (samples-str (format "%ds" samples))
+         (loop-file (make-temp-file "metronome-" nil ".wav"))
+         (low-file (make-temp-file "metronome-" nil ".wav"))
+         (high-file (and accent (make-temp-file "metronome-" nil ".wav")))
+         (success nil))
+    (unwind-protect
+        (progn
+          (metronome--fill-segment sox click samples-str low-file)
+          (when high-file
+            (metronome--fill-segment sox accent samples-str high-file))
+          (let ((inputs
+                 (mapcar (lambda (beat)
+                           (if (and high-file (= beat accent-beat))
+                               high-file
+                             low-file))
+                         (number-sequence 1 beats))))
+            (unless (eql 0 (apply #'call-process sox nil nil nil
+                                  (append inputs (list loop-file))))
+              (error "SoX failed to concatenate the metronome loop")))
+          (setq success t)
+          loop-file)
+      (dolist (file (delq nil (list low-file high-file)))
+        (ignore-errors (delete-file file)))
+      (unless success
+        (ignore-errors (delete-file loop-file))))))
+
+(defun metronome--start-external (bpm)
+  "Start the external SoX player process at BPM."
+  (let* ((sox (metronome--sox-program))
+         (interval (metronome-duration bpm))
+         (loop-file (metronome--make-loop-file bpm sox))
+         (process (condition-case err
+                      (make-process
+                       :name "metronome"
+                       :command (list sox "-q" loop-file "-d" "repeat" "-")
+                       :buffer nil
+                       :noquery t
+                       :sentinel #'metronome--process-sentinel)
+                    (error
+                     (ignore-errors (delete-file loop-file))
+                     (signal (car err) (cdr err))))))
+    (setq metronome--loop-file loop-file
+          metronome-timer process)
+    (when metronome-beat-hook
+      (setq metronome--beat-timer
+            (run-at-time nil interval #'metronome--run-beat-hook)))))
+
+(defun metronome--process-sentinel (process _event)
+  "Handle PROCESS exit and reset state if it exited on its own."
+  (when (and (eq process metronome-timer)
+             (not (process-live-p process)))
+    (setq metronome-timer nil)
+    (when metronome--beat-timer
+      (cancel-timer metronome--beat-timer)
+      (setq metronome--beat-timer nil))
+    (metronome--delete-loop-file)
+    (unless metronome-paused-p
+      (setq metronome-paused-p t)
+      (message "Metronome player exited unexpectedly"))))
+
+(defun metronome--timer-beat ()
+  "Play a beat using the Emacs timer backend."
+  (metronome--run-beat-hook)
+  (let* ((beats (metronome--beats-per-bar))
+         (accent-beat (metronome--accent-beat-index))
+         (accent (and accent-beat (metronome--accent-file))))
+    (setq metronome--beat-index
+          (1+ (% metronome--beat-index beats)))
+    (metronome-play-click
+     (if (and accent (= metronome--beat-index accent-beat))
+         accent
+       metronome-click))))
+
 (defun metronome-cancel-timers ()
-  "Cancel all metronome timers."
-  (dolist (timer timer-list)
-    (when-let (fn (aref timer 5))
-      (when-let (fn (and (symbolp fn)
-                         (symbol-name fn)))
-	;; Only cancel timers running metronome functions
-	(when (string-match "metronome-play-click" fn)
-	  (cancel-timer timer))))))
+  "Cancel all metronome timers and stop any external player process."
+  (when metronome--beat-timer
+    (cancel-timer metronome--beat-timer)
+    (setq metronome--beat-timer nil))
+  (let ((handle metronome-timer))
+    (setq metronome-timer nil)
+    (cond
+     ((timerp handle)
+      (cancel-timer handle))
+     ((processp handle)
+      (when (process-live-p handle)
+        (delete-process handle))))))
+
+(defun metronome--cleanup ()
+  "Stop the metronome and remove temporary files."
+  (ignore-errors (metronome-cancel-timers))
+  (metronome--delete-loop-file))
 
 (defun metronome-stop ()
   "Stop the metronome."
-  (when metronome-timer
-    (metronome-pause)
-    (setq metronome-tempo nil)))
+  (metronome-cancel-timers)
+  (metronome--delete-loop-file)
+  (setq metronome-tempo nil
+        metronome-paused-p nil))
 
 (defun metronome-start (bpm)
-  "Start metronome at BPM beats per minute."
+  "Start metronome at BPM beats per minute.
+BPM can be a number or a symbol, in which case prompt for a new
+tempo."
   (metronome-stop)
-  (let* ((tempo (if (null (symbolp bpm)) bpm
-		  (string-to-number
-		   (read-from-minibuffer "Tempo: "))))
-	 (tempo (if (= tempo 0) 120 tempo))
-	 (interval (metronome-duration tempo)))
-    (setq metronome-timer
-	  (run-at-time nil interval #'metronome-play-click))
+  (let* ((tempo (if (numberp bpm)
+                    bpm
+                  (string-to-number
+                   (read-from-minibuffer "Tempo: "))))
+         (tempo (if (> tempo 0) tempo 120))
+         (interval (metronome-duration tempo)))
+    (if (metronome--use-external-p)
+        (metronome--start-external tempo)
+      (setq metronome-timer
+            (run-at-time nil interval #'metronome--timer-beat)))
     (setq metronome-tempo tempo
-	  metronome-paused-p nil)))
+          metronome-paused-p nil
+          metronome--beat-index 0)))
 
 (defun metronome-pause ()
   "Pause the metronome."
-  (when metronome-timer
+  (when (or metronome-timer metronome--beat-timer)
     (metronome-cancel-timers)
+    (metronome--delete-loop-file)
     (setq metronome-paused-p t)))
 
 (defun metronome-resume ()
   "Resume the metronome."
-  (if-let (last-bpm metronome-tempo)
-      (metronome-start last-bpm)
-    (metronome-start 'prompt))
-  (setq metronome-paused-p nil))
+  (let ((last-bpm metronome-tempo))
+    (if last-bpm
+        (metronome-start last-bpm)
+      (metronome-start 'prompt))))
 
 
 ;;;###autoload
 (defun metronome-set-tempo ()
   "Set a new tempo."
   (interactive)
-  (metronome-start 'prompt)
-  (metronome nil))
+  (metronome-start 'prompt))
 
 ;;;###autoload
 (defun metronome (arg)
   "Start/pause/resume metronome.
 With a prefix ARG, prompt for a new tempo."
   (interactive "P")
-  (if (or arg (null metronome-timer))
-      (metronome-start 'prompt)
-    (if metronome-paused-p
-	(metronome-resume)
-      (metronome-pause))))
+  (cond
+   (arg (metronome-start 'prompt))
+   (metronome-paused-p (metronome-resume))
+   ((null metronome-tempo) (metronome-start 'prompt))
+   (t (metronome-pause))))
+
+(add-hook 'kill-emacs-hook #'metronome--cleanup)
 
 (provide 'metronome)
 ;;; metronome.el ends here

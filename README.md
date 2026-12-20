@@ -18,6 +18,20 @@ from the Emacs package manager. To install it from source, add
 ```
 
 
+## Accurate timing with SoX
+
+When the `sox` command is available, the metronome generates a
+seamless bar-length loop and plays it in a long-running external SoX
+process. Timing is therefore independent of Emacs: garbage
+collection, redisplay, or other Emacs work no longer shift the beat.
+Without SoX, it falls back to an Emacs timer.
+
+To force a backend, customize `metronome-backend`: `'external`
+requires SoX, while `'timer` uses the old Emacs timer implementation.
+On Debian/Ubuntu, SoX can be installed with `sudo apt install sox`;
+on macOS, with `brew install sox`.
+
+
 ## Usage
 
 ```
@@ -28,6 +42,21 @@ then `M-x metronome` to pause/resume, and `C-u M-x metronome` to set a
 new tempo. See the
 [wiki](https://gitlab.com/jagrg/metronome/-/wikis/pages) for more
 information.
+
+
+## Accents
+
+Customize `metronome-beats-per-bar` and `metronome-accent-beat` to
+play an accented click (default: `sounds/high.wav`, customizable via
+`metronome-accent`) on a chosen beat of every bar.  For example, to
+accent the first beat of a 4/4 bar:
+
+```lisp
+(setq metronome-beats-per-bar 4
+      metronome-accent-beat 1)
+```
+
+Set `metronome-accent-beat` to `nil` to disable accents.
 
 
 ## Flashing the modeline on every beat
@@ -41,8 +70,12 @@ information.
            (run-with-timer 0.1 nil #'invert-face 'mode-line))))
     (beep)))
 
-(advice-add 'metronome-play-click :before #'metronome-flash-mode-line)
+(add-hook 'metronome-beat-hook #'metronome-flash-mode-line)
 ```
+
+With the external backend, `metronome-beat-hook` is driven by a
+best-effort Emacs timer for visual feedback; the audio beats remain
+accurate even if the visual update is delayed by Emacs.
 
 
 ## Interacting with the metronome outside Emacs
@@ -50,7 +83,7 @@ information.
 ```bash
 #!/usr/bin/env bash
 
-timer=$(emacsclient -e "metronome-timer");
+timer=$(emacsclient -e "(or metronome-timer metronome-tempo)");
 
 if [ $# -eq 1 ] || [ "$timer" == nil ]
 then
@@ -64,10 +97,9 @@ fi
 
 ## A note on accuracy
 
-The time intervals are good enough as a general reference, but perfect
-timing is difficult on a multitasking system, so expect some limping
-when the system is loaded. A better (but more advanced) option is to
-use the JACK sound server daemon, or the
-[cl-collider](https://github.com/byulparan/cl-collider) library to
-connect to the SuperCollider server.
+With the SoX backend, beat timing is handled by the external player
+process and the audio device, so it is unaffected by Emacs being busy
+or collecting garbage. Visual feedback via `metronome-beat-hook` is
+still subject to Emacs' scheduler. Without SoX, the fallback timer is
+only as reliable as Emacs itself, so installing SoX is recommended.
 
