@@ -80,6 +80,18 @@ playback is driven by the external process backend and does not
 depend on this hook being run on time."
   :type 'hook)
 
+(defcustom metronome-keep-awake-frequency 19000
+  "Frequency in Hz of a quiet continuous tone mixed into the loop.
+Some audio devices mute or suspend their output when the stream
+contains only silence for a while.  A quiet high-frequency tone keeps
+the device awake without being audible.  Set to nil to disable."
+  :type '(choice (const :tag "Disabled" nil) number))
+
+(defcustom metronome-keep-awake-level 0.01
+  "Amplitude of `metronome-keep-awake-frequency' relative to full scale.
+The default is about -40 dBFS and is normally inaudible."
+  :type 'number)
+
 (defconst metronome--sample-rate 44100
   "Sample rate used for generated click loops.")
 
@@ -163,17 +175,43 @@ With optional FILE, play FILE instead of `metronome-click'."
     (user-error "Metronome click sound not found: %s" metronome-click))
   (expand-file-name metronome-click))
 
-(defun metronome--fill-segment (sox click samples-str file)
-  "Use SOX to render CLICK padded to SAMPLES-STR into FILE."
-  (unless (eql 0 (call-process sox nil nil nil
-                               "-D" click
-                               "-r" (number-to-string metronome--sample-rate)
-                               "-c" "2"
-                               file
-                               "rate" (number-to-string metronome--sample-rate)
-                               "pad" "0" samples-str
-                               "trim" "0" samples-str))
-    (error "SoX failed to generate the metronome click segment")))
+(defun metronome--sox-run (sox message args)
+  "Run SOX with argument list ARGS.
+Signal an error with MESSAGE on failure."
+  (unless (eql 0 (apply #'call-process sox nil nil nil args))
+    (error "%s" message)))
+
+(defun metronome--make-temp-wav ()
+  "Create and return a temporary WAV file name."
+  (make-temp-file "metronome-" nil ".wav"))
+
+(defun metronome--keep-awake-p ()
+  "Return non-nil when a keep-awake tone should be mixed into the loop."
+  (and (numberp metronome-keep-awake-frequency)
+       (> metronome-keep-awake-frequency 0)
+       (numberp metronome-keep-awake-level)
+       (> metronome-keep-awake-level 0)))
+
+(defun metronome--fill-segment (sox click samples file)
+  "Use SOX to render CLICK padded to SAMPLES frames into FILE."
+  (let ((rate (number-to-string metronome--sample-rate))
+        (samples-str (format "%ds" samples)))
+    (metronome--sox-run
+     sox "SoX failed to generate the metronome click segment"
+     (list "-D" click "-r" rate "-c" "2" file
+           "rate" rate "pad" "0" samples-str "trim" "0" samples-str))))
+
+(defun metronome--write-tone (sox samples file)
+  "Write a continuous keep-awake tone of SAMPLES frames to FILE using SOX."
+  (let ((rate (number-to-string metronome--sample-rate))
+        (duration (format "%.9f"
+                          (/ samples (float metronome--sample-rate)))))
+    (metronome--sox-run
+     sox "SoX failed to generate keep-awake tone"
+     (list "-D" "-n" "-r" rate "-c" "2" "-b" "16" file
+           "synth" duration
+           "sine" (number-to-string metronome-keep-awake-frequency)
+           "vol" (number-to-string metronome-keep-awake-level)))))
 
 (defun metronome--make-loop-file (bpm sox)
   "Create a seamless bar-length WAV loop for BPM using SOX.
@@ -184,29 +222,43 @@ Return the name of the generated file."
          (accent (and accent-beat (metronome--accent-file)))
          (samples (max 1 (round (* metronome--sample-rate
                                    (/ 60.0 (float bpm))))))
-         (samples-str (format "%ds" samples))
-         (loop-file (make-temp-file "metronome-" nil ".wav"))
-         (low-file (make-temp-file "metronome-" nil ".wav"))
-         (high-file (and accent (make-temp-file "metronome-" nil ".wav")))
+         (total-samples (* beats samples))
+         (total-str (format "%ds" total-samples))
+         (keep-awake (metronome--keep-awake-p))
+         (loop-file (metronome--make-temp-wav))
+         (concat-file (if keep-awake
+                          (metronome--make-temp-wav)
+                        loop-file))
+         (low-file (metronome--make-temp-wav))
+         (high-file (and accent (metronome--make-temp-wav)))
+         (tone-file (and keep-awake (metronome--make-temp-wav)))
          (success nil))
     (unwind-protect
         (progn
-          (metronome--fill-segment sox click samples-str low-file)
+          (metronome--fill-segment sox click samples low-file)
           (when high-file
-            (metronome--fill-segment sox accent samples-str high-file))
+            (metronome--fill-segment sox accent samples high-file))
           (let ((inputs
                  (mapcar (lambda (beat)
                            (if (and high-file (= beat accent-beat))
                                high-file
                              low-file))
                          (number-sequence 1 beats))))
-            (unless (eql 0 (apply #'call-process sox nil nil nil
-                                  (append inputs (list loop-file))))
-              (error "SoX failed to concatenate the metronome loop")))
+            (metronome--sox-run
+             sox "SoX failed to concatenate the metronome loop"
+             (append inputs (list concat-file))))
+          (when keep-awake
+            (metronome--write-tone sox total-samples tone-file)
+            (metronome--sox-run
+             sox "SoX failed to mix keep-awake tone"
+             (list "-D" "-m" concat-file tone-file loop-file
+                   "vol" "2" "trim" "0" total-str)))
           (setq success t)
           loop-file)
-      (dolist (file (delq nil (list low-file high-file)))
+      (dolist (file (delq nil (list low-file high-file tone-file)))
         (ignore-errors (delete-file file)))
+      (unless (equal concat-file loop-file)
+        (ignore-errors (delete-file concat-file)))
       (unless success
         (ignore-errors (delete-file loop-file))))))
 

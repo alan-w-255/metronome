@@ -31,6 +31,12 @@ requires SoX, while `'timer` uses the old Emacs timer implementation.
 On Debian/Ubuntu, SoX can be installed with `sudo apt install sox`;
 on macOS, with `brew install sox`.
 
+Some USB audio codecs mute or suspend their output when the stream
+contains only silence. The generated loop therefore includes a very
+quiet continuous 19 kHz tone. Customize
+`metronome-keep-awake-frequency` (set it to `nil` to disable) and
+`metronome-keep-awake-level` to adjust or turn it off.
+
 
 ## Usage
 
